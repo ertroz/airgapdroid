@@ -512,7 +512,7 @@ export async function cleanupStudioOnShutdown(): Promise<void> {
     });
     const hasOtherRunningContainers = Boolean(remaining.ok && remaining.stdout.trim().length > 0);
     if (!hasOtherRunningContainers) {
-      await runCmd(runtime.binary, ['stop'], { timeoutMs: 10_000, env });
+      await runCmd(runtime.binary, ['engine', 'stop'], { timeoutMs: 10_000, env });
     }
   }
 }

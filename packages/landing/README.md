@@ -31,7 +31,7 @@ Connect this repository in the Cloudflare Dashboard:
 
 Optional build environment variables (see `.env.example`):
 - `VITE_GITHUB_REPO` (e.g. `your-org/airgapdroid`)
-- `VITE_RELEASE_VERSION` (e.g. `1.1.0`)
+- `VITE_RELEASE_VERSION` (e.g. `1.1.1`)
 - `VITE_GUMROAD_URL` (your Gumroad Pro checkout URL)
 - `VITE_KIRI_REPO` (default `libracoder/kiri`)
 
