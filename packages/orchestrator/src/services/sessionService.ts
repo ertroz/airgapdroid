@@ -5,6 +5,10 @@ import type {
   RuntimeMode,
   SessionAutomationStep,
 } from '../types.js';
+import {
+  applyAndroidGlobalProxyWithExclusions,
+  clearAndroidGlobalProxy,
+} from '../utils/androidProxyHelper.js';
 import { runCmd, sleep } from '../utils/shell.js';
 import { isAndroidVersionAllowed } from './licenseService.js';
 import { logcatService } from './logcatService.js';
@@ -289,6 +293,25 @@ async function applyDeviceHttpProxy(
 ): Promise<{ ok: boolean; detail: string }> {
   if (enabled) {
     const proxyTarget = `${proxyHost}:${config.mitmProxyPort}`;
+    // Android 10+ `settings put global http_proxy` resets the exclusion list (`xl=`) to empty.
+    // Call ConnectivityManager.setGlobalProxy(ProxyInfo) via SetProxy helper so 127.0.0.1,localhost bypasses mitmweb.
+    const cmProxyRes = await applyAndroidGlobalProxyWithExclusions(
+      serial,
+      proxyHost,
+      config.mitmProxyPort,
+      PROXY_EXCLUSION_LIST
+    );
+    if (cmProxyRes.ok) {
+      await runCmd('adb', ['-s', serial, 'shell', 'settings', 'delete', 'global', 'http_proxy'], {
+        timeoutMs: 5000,
+      });
+      return {
+        ok: true,
+        detail: `Configured global HTTP proxy to ${proxyTarget} with enforced exclusion list (${PROXY_EXCLUSION_LIST}; inspect in mitmweb on :${config.mitmWebPort}).`,
+      };
+    }
+
+    // Fallback for non-rooted direct-ADB targets without NETWORK_SETTINGS permission
     const proxyRes = await runCmd(
       'adb',
       ['-s', serial, 'shell', 'settings', 'put', 'global', 'http_proxy', proxyTarget],
@@ -311,8 +334,19 @@ async function applyDeviceHttpProxy(
     return {
       ok: proxyRes.ok,
       detail: proxyRes.ok
-        ? `Configured global http_proxy to ${proxyTarget} (excluding ${PROXY_EXCLUSION_LIST}; inspect in mitmweb on :${config.mitmWebPort}).`
+        ? `Configured global http_proxy to ${proxyTarget} (fallback; ${cmProxyRes.error || 'unrooted target'}).`
         : `Could not configure global http_proxy: ${proxyRes.stderr}`,
+    };
+  }
+
+  const cmClearRes = await clearAndroidGlobalProxy(serial);
+  if (cmClearRes.ok) {
+    await runCmd('adb', ['-s', serial, 'shell', 'settings', 'delete', 'global', 'http_proxy'], {
+      timeoutMs: 5000,
+    });
+    return {
+      ok: true,
+      detail: `Bypassed HTTP proxy on ${serial} (direct host/VPN routing active).`,
     };
   }
 
