@@ -1,3 +1,5 @@
+import fs from 'node:fs';
+import path from 'node:path';
 import { config } from '../config.js';
 import type {
   ActiveSession,
@@ -203,6 +205,22 @@ async function injectCertIntoStore(
   };
 }
 
+async function pushUserCaFallbackToDownloads(serial: string): Promise<string | null> {
+  const candidates = [
+    path.join(config.paths.mitmRepoDir, 'mitmproxy-ca-cert.cer'),
+    path.join(config.paths.mitmRepoDir, 'mitmproxy-ca-cert.pem'),
+    path.join(config.paths.certsHomeDir, 'mitmproxy-ca-cert.cer'),
+  ];
+  const source = candidates.find((candidate) => fs.existsSync(candidate));
+  if (!source) return null;
+
+  const target = '/sdcard/Download/airgapdroid-mitm-ca.cer';
+  const pushRes = await runCmd('adb', ['-s', serial, 'push', source, target], {
+    timeoutMs: 8000,
+  });
+  return pushRes.ok ? target : null;
+}
+
 async function injectAndroidSystemCaCert(
   serial: string
 ): Promise<{ injected: boolean; status: SessionAutomationStep['status']; detail: string }> {
@@ -216,9 +234,27 @@ async function injectAndroidSystemCaCert(
   }
 
   // Ensure ADB runs as root on Redroid / rooted emulators
-  await runCmd('adb', ['-s', serial, 'root'], { timeoutMs: 6000 });
-  await sleep(600);
-  await runCmd('adb', ['connect', serial], { timeoutMs: 4000 });
+  const rootRes = await runCmd('adb', ['-s', serial, 'root'], { timeoutMs: 6000 });
+  const rootRestarted =
+    rootRes.ok && !/cannot run as root/i.test(`${rootRes.stdout} ${rootRes.stderr}`);
+  if (rootRestarted) {
+    await sleep(600);
+    if (serial.includes(':')) {
+      await runCmd('adb', ['connect', serial], { timeoutMs: 4000 });
+    }
+  }
+
+  const uidRes = await runCmd('adb', ['-s', serial, 'shell', 'id -u'], { timeoutMs: 4000 });
+  if (!uidRes.ok || uidRes.stdout.trim() !== '0') {
+    const pushedUserCa = await pushUserCaFallbackToDownloads(serial);
+    return {
+      injected: false,
+      status: 'warning',
+      detail: pushedUserCa
+        ? `Non-rooted target: system CA skipped. Pushed ${pushedUserCa} — install it in Android Settings -> Security -> Install a certificate -> CA certificate if your APK trusts user CAs.`
+        : 'Non-rooted target: system CA injection skipped (install ~/.mitmproxy/mitmproxy-ca-cert.cer as User CA on the device if your APK trusts user CAs).',
+    };
+  }
 
   await runCmd('adb', ['-s', serial, 'remount'], { timeoutMs: 8000 });
 
@@ -369,6 +405,27 @@ async function applyDeviceHttpProxy(
       ? `Bypassed HTTP proxy on ${serial} (direct host/VPN routing active).`
       : `Proxy reset skipped or device offline (${resetProxy.stderr}).`,
   };
+}
+
+/**
+ * Tunnel mitmproxy port (8080) over ADB reverse for direct-ADB devices so USB/Wi-Fi ADB
+ * targets reach the laptop's mitmweb + VPN without needing Wi-Fi LAN firewall access.
+ */
+async function setupDirectAdbProxyTunnel(serial: string): Promise<{ ok: boolean; stderr: string }> {
+  const res = await runCmd(
+    'adb',
+    ['-s', serial, 'reverse', `tcp:${config.mitmProxyPort}`, `tcp:${config.mitmProxyPort}`],
+    { timeoutMs: 8000 }
+  );
+  return { ok: res.ok, stderr: res.stderr || res.stdout };
+}
+
+async function removeDirectAdbProxyTunnel(serial: string): Promise<void> {
+  await runCmd(
+    'adb',
+    ['-s', serial, 'reverse', '--remove', `tcp:${config.mitmProxyPort}`],
+    { timeoutMs: 5000 }
+  );
 }
 
 /**
@@ -555,7 +612,15 @@ export async function startSession(params: {
     });
   }
 
-  // Automation 1: Auto ADB Reverse for React Native Metro Bundler (8081)
+  // Automation 1: Auto SSL CA Cert Injection (must run before `adb reverse` because `adb root` restarts adbd)
+  const certResult = await injectAndroidSystemCaCert(serial);
+  automations.push({
+    step: 'HTTPS CA Certificate Injection',
+    status: certResult.status,
+    detail: certResult.detail,
+  });
+
+  // Automation 2: Auto ADB Reverse for React Native Metro Bundler (8081)
   const reverseRes = await runCmd(
     'adb',
     ['-s', serial, 'reverse', `tcp:${config.metroPort}`, `tcp:${config.metroPort}`],
@@ -570,22 +635,39 @@ export async function startSession(params: {
       : `Could not set ADB reverse 8081: ${reverseRes.stderr}`,
   });
 
-  // Automation 2: Auto SSL CA Cert Injection for rooted devices (e.g., Redroid, incl. Android 14+ APEX)
-  const certResult = await injectAndroidSystemCaCert(serial);
-  automations.push({
-    step: 'HTTPS CA Certificate Injection',
-    status: certResult.status,
-    detail: certResult.detail,
-  });
-
   // Automation 2b: Forward Redroid DNS (8.8.8.8) to host/VPN bridge DNS so VPN split-DNS works even without proxy
   if (mode === 'docker') {
     const dnsStep = await configureRedroidVpnDns(serial);
     automations.push(dnsStep);
   }
 
-  // Automation 3: Inject Global HTTP Proxy pointing to mitmproxy (:8080) with localhost exclusion
-  const proxyHost = params.proxyHost?.trim() || detectHostProxyIp(mode, activeEngine ?? 'kiri');
+  // Automation 3: Resolve proxyHost (prefer USB `adb reverse` in direct-adb so VPN firewalls don't block Wi-Fi LAN)
+  const explicitProxyHost = params.proxyHost?.trim() || config.proxyHostOverride;
+  let proxyHost = explicitProxyHost || detectHostProxyIp(mode, activeEngine ?? 'kiri');
+
+  if (!explicitProxyHost && mode === 'direct-adb') {
+    if (proxyEnabled) {
+      const tunnel = await setupDirectAdbProxyTunnel(serial);
+      if (tunnel.ok) {
+        proxyHost = '127.0.0.1';
+        automations.push({
+          step: `USB Proxy Tunnel (${config.mitmProxyPort})`,
+          status: 'ok',
+          detail: `Executed adb -s ${serial} reverse tcp:${config.mitmProxyPort} tcp:${config.mitmProxyPort} so traffic routes through host mitmweb & laptop VPN over ADB.`,
+        });
+      } else {
+        automations.push({
+          step: `USB Proxy Tunnel (${config.mitmProxyPort})`,
+          status: 'warning',
+          detail: `Could not bind adb reverse ${config.mitmProxyPort} (${tunnel.stderr}); falling back to LAN host IP ${proxyHost}.`,
+        });
+      }
+    } else {
+      await removeDirectAdbProxyTunnel(serial);
+      proxyHost = '127.0.0.1';
+    }
+  }
+
   const proxyApply = await applyDeviceHttpProxy(serial, proxyHost, proxyEnabled);
   const proxyConfigured = proxyEnabled && proxyApply.ok;
   automations.push({
@@ -642,21 +724,51 @@ export async function setSessionProxyEnabled(enabled: boolean): Promise<ActiveSe
 
   const serial = currentSession.deviceSerial;
   const mode = currentSession.mode ?? 'docker';
-  const proxyHost =
+  let proxyHost =
     currentSession.proxyHost?.trim() ||
     detectHostProxyIp(mode, currentSession.containerEngine ?? 'kiri');
+
+  const extraAutomations: SessionAutomationStep[] = [];
+  if (mode === 'direct-adb' && !config.proxyHostOverride) {
+    if (enabled) {
+      const tunnel = await setupDirectAdbProxyTunnel(serial);
+      if (tunnel.ok) {
+        proxyHost = '127.0.0.1';
+        extraAutomations.push({
+          step: `USB Proxy Tunnel (${config.mitmProxyPort})`,
+          status: 'ok',
+          detail: `Executed adb -s ${serial} reverse tcp:${config.mitmProxyPort} tcp:${config.mitmProxyPort} so traffic routes through host mitmweb & laptop VPN over ADB.`,
+        });
+      } else {
+        proxyHost = detectHostProxyIp(mode, currentSession.containerEngine ?? 'kiri');
+        extraAutomations.push({
+          step: `USB Proxy Tunnel (${config.mitmProxyPort})`,
+          status: 'warning',
+          detail: `Could not bind adb reverse ${config.mitmProxyPort} (${tunnel.stderr}); falling back to LAN host IP ${proxyHost}.`,
+        });
+      }
+    } else {
+      await removeDirectAdbProxyTunnel(serial);
+    }
+  }
 
   const res = await applyDeviceHttpProxy(serial, proxyHost, enabled);
   if (enabled && !res.ok) {
     throw new Error(res.detail);
   }
 
+  const replacedSteps = new Set([
+    'Global HTTP Proxy (8080)',
+    ...extraAutomations.map((a) => a.step),
+  ]);
+
   currentSession = {
     ...currentSession,
     proxyHost,
     proxyConfigured: enabled ? res.ok : false,
     automations: [
-      ...currentSession.automations.filter((a) => a.step !== 'Global HTTP Proxy (8080)'),
+      ...currentSession.automations.filter((a) => !replacedSteps.has(a.step)),
+      ...extraAutomations,
       {
         step: 'Global HTTP Proxy (8080)',
         status: enabled ? (res.ok ? 'ok' : 'warning') : 'skipped',
@@ -692,12 +804,13 @@ export async function stopSession(): Promise<{
         : resetProxy.detail,
     });
 
-    // Remove reverse port mapping
+    // Remove reverse port mappings (Metro 8081 & Direct-ADB proxy 8080)
     await runCmd(
       'adb',
       ['-s', serial, 'reverse', '--remove', `tcp:${config.metroPort}`],
       { timeoutMs: 5000 }
     );
+    await removeDirectAdbProxyTunnel(serial);
 
     if (mode === 'docker' || serial.includes(':')) {
       await runCmd('adb', ['disconnect', serial], { timeoutMs: 5000 });

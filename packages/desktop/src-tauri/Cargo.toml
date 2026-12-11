@@ -1,6 +1,6 @@
 [package]
 name = "local-web-qa-studio-desktop"
-version = "1.2.0"
+version = "1.2.1"
 description = "AirgapDroid — Self-hosted local Android QA & Developer Studio"
 authors = ["AirgapDroid"]
 edition = "2021"

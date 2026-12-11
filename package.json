@@ -1,6 +1,6 @@
 {
   "name": "local-web-qa-studio",
-  "version": "1.2.0",
+  "version": "1.2.1",
   "private": true,
   "description": "Self-hosted local Android QA & Developer Studio — Kiri-first lightweight alternative to Android Studio AVD and BrowserStack",
   "workspaces": [

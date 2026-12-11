@@ -1,7 +1,7 @@
 export type PlatformId = 'macos' | 'windows' | 'linux';
 
 const githubRepo = (import.meta.env.VITE_GITHUB_REPO as string | undefined)?.trim() || 'ertroz/airgapdroid';
-const appVersion = (import.meta.env.VITE_RELEASE_VERSION as string | undefined)?.trim() || '1.2.0';
+const appVersion = (import.meta.env.VITE_RELEASE_VERSION as string | undefined)?.trim() || '1.2.1';
 const bundleVersion = (import.meta.env.VITE_BUNDLE_VERSION as string | undefined)?.trim() || appVersion;
 const releaseTag = `v${appVersion}`;
 const gumroadUrl =
