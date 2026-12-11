@@ -2,7 +2,7 @@ export type PlatformId = 'macos' | 'windows' | 'linux';
 
 const githubRepo = (import.meta.env.VITE_GITHUB_REPO as string | undefined)?.trim() || 'ertroz/airgapdroid';
 const appVersion = (import.meta.env.VITE_RELEASE_VERSION as string | undefined)?.trim() || '1.1.0';
-const bundleVersion = (import.meta.env.VITE_BUNDLE_VERSION as string | undefined)?.trim() || '1.0.0';
+const bundleVersion = (import.meta.env.VITE_BUNDLE_VERSION as string | undefined)?.trim() || appVersion;
 const releaseTag = `v${appVersion}`;
 const gumroadUrl =
   (import.meta.env.VITE_GUMROAD_URL as string | undefined)?.trim() || 'https://ertrozian.gumroad.com/l/yzwkx';
