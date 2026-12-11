@@ -80,7 +80,7 @@ export async function startScreenRecord(requestedSerial?: string): Promise<{
   const proc = spawn(
     adb,
     ['-s', serial, 'shell', 'screenrecord', '--time-limit', '180', remotePath],
-    { stdio: ['ignore', 'pipe', 'pipe'] }
+    { stdio: ['ignore', 'pipe', 'pipe'], windowsHide: true }
   );
 
   const startedAt = new Date().toISOString();

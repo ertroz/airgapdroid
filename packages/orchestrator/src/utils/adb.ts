@@ -1,4 +1,5 @@
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 
 let cachedAdbPath: string | null = null;
@@ -27,11 +28,13 @@ export function getAdbBinary(): string {
     return cachedAdbPath;
   }
 
-  const home = process.env.HOME || process.env.USERPROFILE || '';
+  const home = process.env.HOME || process.env.USERPROFILE || os.homedir();
   const sdkCandidates = [
     path.join(home, 'Library/Android/sdk/platform-tools', adbName),
     path.join(home, 'Android/Sdk/platform-tools', adbName),
     path.join(process.env.LOCALAPPDATA || '', 'Android/Sdk/platform-tools', adbName),
+    path.join(home, 'AppData/Local/Android/Sdk/platform-tools', adbName),
+    path.join(process.env['ProgramFiles(x86)'] || '', 'Android/android-sdk/platform-tools', adbName),
   ];
 
   for (const candidate of sdkCandidates) {

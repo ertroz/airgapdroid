@@ -72,6 +72,7 @@ class LogcatStreamer {
     try {
       const child = spawn(getAdbBinary(), ['-s', serial, 'logcat', '-v', 'threadtime', '*:E'], {
         stdio: ['ignore', 'pipe', 'pipe'],
+        windowsHide: true,
       });
 
       this.adbProcess = child;

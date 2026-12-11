@@ -78,8 +78,13 @@ async function cleanupRedroidContainers(runtimeBin?: string): Promise<number> {
   return ids.length;
 }
 
-async function waitForAdbDeviceReady(serial: string, maxWaitMs = 45_000): Promise<boolean> {
+async function waitForAdbDeviceReady(
+  serial: string,
+  maxWaitMs = 45_000,
+  containerCtx?: { binary: string; containerName: string }
+): Promise<boolean> {
   const deadline = Date.now() + maxWaitMs;
+  const env = getKiriEnv();
   while (Date.now() < deadline) {
     await runCmd('adb', ['connect', serial], { timeoutMs: 5000 });
     const stateRes = await runCmd('adb', ['-s', serial, 'get-state'], { timeoutMs: 5000 });
@@ -91,6 +96,22 @@ async function waitForAdbDeviceReady(serial: string, maxWaitMs = 45_000): Promis
         return true;
       }
     }
+
+    if (containerCtx) {
+      const psRes = await runCmd(
+        containerCtx.binary,
+        ['ps', '-a', '--filter', `name=^/${containerCtx.containerName}$`, '--format', '{{.Status}}'],
+        { timeoutMs: 5000, env }
+      );
+      const status = psRes.stdout.trim();
+      if (/^(Exited|Dead)/i.test(status)) {
+        throw new Error(
+          `Redroid container ${containerCtx.containerName} exited unexpectedly (${status}). ` +
+            'Guest kernel likely lacks Android binderfs — open System Check and run Auto-Configure Binder Kernel.'
+        );
+      }
+    }
+
     await sleep(1500);
   }
   return false;
@@ -108,36 +129,20 @@ async function injectAndroidSystemCaCert(
     };
   }
 
-  // Attempt adb root (succeeds on Redroid & userdebug emulators; gracefully fails on stock retail phones)
-  const rootRes = await runCmd('adb', ['-s', serial, 'root'], { timeoutMs: 8000 });
-  await sleep(800);
-  const idRes = await runCmd('adb', ['-s', serial, 'shell', 'id'], { timeoutMs: 5000 });
-  const hasRoot =
-    idRes.ok && (idRes.stdout.includes('uid=0(root)') || rootRes.stdout.includes('already running as root'));
+  // Ensure ADB runs as root on Redroid / rooted emulators
+  await runCmd('adb', ['-s', serial, 'root'], { timeoutMs: 6000 });
+  await sleep(600);
+  await runCmd('adb', ['connect', serial], { timeoutMs: 4000 });
 
-  if (!hasRoot) {
-    return {
-      injected: false,
-      status: 'skipped',
-      detail:
-        'Device is not rooted (standard for physical retail phones). Install mitmproxy CA manually via http://mitm.it if needed.',
-    };
-  }
-
-  // Remount /system read-write (works on Redroid & classic system partitions)
   await runCmd('adb', ['-s', serial, 'remount'], { timeoutMs: 8000 });
-  await runCmd('adb', ['-s', serial, 'shell', 'mount -o rw,remount /system || mount -o rw,remount /'], {
-    timeoutMs: 6000,
-  });
 
-  const remotePath = `/system/etc/security/cacerts/${cert.fileName}`;
-  const pushRes = await runCmd('adb', ['-s', serial, 'push', cert.fullPath, remotePath], {
+  const targetPath = `/system/etc/security/cacerts/${cert.fileName}`;
+  const pushRes = await runCmd('adb', ['-s', serial, 'push', cert.fullPath, targetPath], {
     timeoutMs: 10_000,
   });
 
   if (pushRes.ok) {
-    await runCmd('adb', ['-s', serial, 'shell', 'chmod', '644', remotePath], { timeoutMs: 5000 });
-    await runCmd('adb', ['-s', serial, 'shell', 'chown', 'root:root', remotePath], {
+    await runCmd('adb', ['-s', serial, 'shell', `chmod 644 ${targetPath}`], {
       timeoutMs: 5000,
     });
     return {
@@ -249,6 +254,8 @@ export async function startSession(params: {
         '--name',
         containerName,
         '--privileged',
+        '--add-host',
+        'host.docker.internal:host-gateway',
         '-p',
         '5555:5555',
         image,
@@ -273,10 +280,19 @@ export async function startSession(params: {
     });
 
     serial = REDROID_ADB_SERIAL;
-    const booted = await waitForAdbDeviceReady(serial, 45_000);
+    const booted = await waitForAdbDeviceReady(serial, 45_000, {
+      binary: runtime.binary,
+      containerName,
+    });
     if (!booted) {
       // Try one more adb connect so user can still observe boot progress via ws-scrcpy
       await runCmd('adb', ['connect', serial], { timeoutMs: 5000 });
+      const stateCheck = await runCmd('adb', ['-s', serial, 'get-state'], { timeoutMs: 4000 });
+      if (!stateCheck.ok || !stateCheck.stdout.includes('device')) {
+        throw new Error(
+          `ADB could not connect to ${serial}. Check container status and guest binderfs support in System Check.`
+        );
+      }
       automations.push({
         step: 'ADB Connect',
         status: 'warning',

@@ -55,7 +55,7 @@ const bakedWslBinderKernelUrl =
   typeof __QA_WSL_BINDER_KERNEL_URL__ !== 'undefined' ? __QA_WSL_BINDER_KERNEL_URL__ : '';
 
 const certsHomeDir = path.join(qaStudioHome, 'certs');
-const apkTmpDir = '/tmp/qa-apks';
+const apkTmpDir = path.join(os.tmpdir(), 'qa-apks');
 const mitmWebPort = Number(process.env.MITM_WEB_PORT || 8082);
 const gumroadProductId = process.env.GUMROAD_PRODUCT_ID?.trim() || bakedGumroadProductId;
 const gumroadProductPermalink =

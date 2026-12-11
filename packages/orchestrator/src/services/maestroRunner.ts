@@ -1,6 +1,7 @@
 import { spawn } from 'node:child_process';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import type { FlowRunReport, MaestroTemplate, RecordedFlowStep } from '../types.js';
 import { runCmd } from '../utils/shell.js';
@@ -8,6 +9,7 @@ import { runRecordedFlow, saveFlowRunReport } from './automationRecorder.js';
 import { automationWs } from './automationWs.js';
 import { logcatService } from './logcatService.js';
 import { getActiveSession } from './sessionService.js';
+import { getHostToolEnv } from './systemService.js';
 
 const MAESTRO_TEMPLATES: MaestroTemplate[] = [
   {
@@ -178,7 +180,12 @@ export async function runMaestroYaml(input: {
     throw err;
   }
 
-  const maestroCheck = await runCmd('maestro', ['--version'], { timeoutMs: 4000 });
+  const hostEnv = getHostToolEnv();
+  const maestroCheck = await runCmd('maestro', ['--version'], {
+    timeoutMs: 4000,
+    env: hostEnv,
+    shell: process.platform === 'win32',
+  });
   if (!maestroCheck.ok) {
     automationWs.emitLog(
       'Maestro CLI not detected on PATH — using built-in ADB YAML fallback executor.',
@@ -199,7 +206,7 @@ export async function runMaestroYaml(input: {
   }
 
   // Native Maestro CLI execution
-  const tmpYaml = path.join('/tmp', `qa-studio-maestro-${Date.now()}.yaml`);
+  const tmpYaml = path.join(os.tmpdir(), `qa-studio-maestro-${Date.now()}.yaml`);
   fs.writeFileSync(tmpYaml, input.yaml, 'utf8');
 
   const runId = `run-${Date.now()}-${crypto.randomUUID().slice(0, 6)}`;
@@ -212,6 +219,9 @@ export async function runMaestroYaml(input: {
   const exitCode = await new Promise<number>((resolve) => {
     const child = spawn('maestro', ['--device', serial, 'test', tmpYaml], {
       stdio: ['ignore', 'pipe', 'pipe'],
+      env: hostEnv,
+      shell: process.platform === 'win32',
+      windowsHide: true,
     });
 
     const handleData = (chunk: Buffer, isErr = false) => {

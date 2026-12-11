@@ -54,6 +54,10 @@ interface RuntimeStateCache {
   verifiedAt: string;
 }
 
+// Verify binderfs live at least once per orchestrator process lifetime so a Mac/Windows
+// reboot or Kiri daemon LaunchAgent reset never causes a stale false-positive cache hit.
+let liveBinderVerifiedInProcess = false;
+
 function readRuntimeState(): RuntimeStateCache | null {
   try {
     if (!fs.existsSync(config.paths.runtimeStateFile)) return null;
@@ -75,6 +79,7 @@ function writeRuntimeState(state: RuntimeStateCache): void {
 }
 
 function clearRuntimeState(): void {
+  liveBinderVerifiedInProcess = false;
   try {
     if (fs.existsSync(config.paths.runtimeStateFile)) {
       fs.unlinkSync(config.paths.runtimeStateFile);
@@ -84,7 +89,7 @@ function clearRuntimeState(): void {
   }
 }
 
-function getLatestMacosBinderKernelUrl(): string {
+function readEnvOverride(key: string, fallback: string): string {
   for (const envPath of [
     path.join(config.paths.qaStudioHome, '.env'),
     path.join(config.repoRoot, '.env'),
@@ -92,34 +97,65 @@ function getLatestMacosBinderKernelUrl(): string {
     try {
       if (fs.existsSync(envPath)) {
         const parsed = dotenv.parse(fs.readFileSync(envPath, 'utf8'));
-        const val = parsed.MACOS_BINDER_KERNEL_URL?.trim();
+        const val = parsed[key]?.trim();
         if (val) return val;
       }
     } catch {
       // Fallback to next candidate
     }
   }
-  return config.macosBinderKernelUrl;
+  return fallback;
 }
 
-function resolveKiriBinaryPath(): string {
-  const configured = config.kiriBinary;
-  if (configured.includes('/')) return configured;
+function getLatestMacosBinderKernelUrl(): string {
+  return readEnvOverride('MACOS_BINDER_KERNEL_URL', config.macosBinderKernelUrl);
+}
 
-  const candidates = [
-    '/Applications/Kiri.app/Contents/MacOS/kiri',
-    path.join(os.homedir(), 'Applications/Kiri.app/Contents/MacOS/kiri'),
-    path.join(os.homedir(), '.kiri/bin/kiri'),
-    '/opt/homebrew/bin/kiri',
-    '/usr/local/bin/kiri',
+function getLatestWslBinderKernelUrl(): string {
+  return readEnvOverride('WSL_BINDER_KERNEL_URL', config.wslBinderKernelUrl);
+}
+
+function getWindowsKiriInstallDirs(): string[] {
+  const localAppData = process.env.LOCALAPPDATA || path.join(os.homedir(), 'AppData', 'Local');
+  const programFiles = process.env.ProgramFiles || 'C:\\Program Files';
+  return [
+    path.join(localAppData, 'Kiri', 'bin'),
+    path.join(localAppData, 'Kiri'),
+    path.join(programFiles, 'Kiri', 'bin'),
+    path.join(programFiles, 'Kiri'),
+    path.join(os.homedir(), '.kiri', 'bin'),
   ];
+}
 
-  // Prefer PATH if available, otherwise check known macOS/Linux bundle locations
-  const pathDirs = (process.env.PATH || '').split(path.delimiter).filter(Boolean);
-  for (const dir of pathDirs) {
-    const full = path.join(dir, configured);
-    if (fs.existsSync(full)) return full;
+export function resolveKiriBinaryPath(): string {
+  const configured = config.kiriBinary;
+  if (configured.includes('/') || configured.includes('\\') || path.isAbsolute(configured)) {
+    return configured;
   }
+
+  const isWin = process.platform === 'win32';
+  const exeNames = isWin && !configured.toLowerCase().endsWith('.exe')
+    ? [`${configured}.exe`, configured]
+    : [configured];
+
+  const kiriEnv = getKiriEnv();
+  const pathDirs = (kiriEnv.PATH || process.env.PATH || '').split(path.delimiter).filter(Boolean);
+  for (const dir of pathDirs) {
+    for (const exeName of exeNames) {
+      const full = path.join(dir, exeName);
+      if (fs.existsSync(full)) return full;
+    }
+  }
+
+  const candidates = isWin
+    ? getWindowsKiriInstallDirs().flatMap((dir) => exeNames.map((exeName) => path.join(dir, exeName)))
+    : [
+        '/Applications/Kiri.app/Contents/MacOS/kiri',
+        path.join(os.homedir(), 'Applications/Kiri.app/Contents/MacOS/kiri'),
+        path.join(os.homedir(), '.kiri/bin/kiri'),
+        '/opt/homebrew/bin/kiri',
+        '/usr/local/bin/kiri',
+      ];
 
   for (const candidate of candidates) {
     if (fs.existsSync(candidate)) return candidate;
@@ -130,11 +166,19 @@ function resolveKiriBinaryPath(): string {
 
 export function getHostToolEnv(): NodeJS.ProcessEnv {
   const env: NodeJS.ProcessEnv = { ...process.env };
-  const extraDirs = [
-    '/opt/homebrew/bin',
-    '/usr/local/bin',
-    path.join(os.homedir(), '.maestro/bin'),
-  ].filter((d) => fs.existsSync(d));
+  const extraDirs = (
+    process.platform === 'win32'
+      ? [
+          path.join(process.env.LOCALAPPDATA || '', 'Android', 'Sdk', 'platform-tools'),
+          path.join(os.homedir(), 'AppData', 'Local', 'Android', 'Sdk', 'platform-tools'),
+          path.join(os.homedir(), '.maestro', 'bin'),
+        ]
+      : [
+          '/opt/homebrew/bin',
+          '/usr/local/bin',
+          path.join(os.homedir(), '.maestro/bin'),
+        ]
+  ).filter((d) => d && fs.existsSync(d));
 
   if (extraDirs.length > 0) {
     env.PATH = `${extraDirs.join(path.delimiter)}${path.delimiter}${env.PATH || ''}`;
@@ -144,13 +188,17 @@ export function getHostToolEnv(): NodeJS.ProcessEnv {
 
 export function getKiriEnv(): NodeJS.ProcessEnv {
   const env: NodeJS.ProcessEnv = getHostToolEnv();
-  const extraDirs = [
-    '/Applications/Kiri.app/Contents/MacOS',
-    '/Applications/Kiri.app/Contents/Resources/bin',
-    path.join(os.homedir(), 'Applications/Kiri.app/Contents/MacOS'),
-    path.join(os.homedir(), 'Applications/Kiri.app/Contents/Resources/bin'),
-    path.join(os.homedir(), '.kiri/bin'),
-  ].filter((d) => fs.existsSync(d));
+  const extraDirs = (
+    process.platform === 'win32'
+      ? getWindowsKiriInstallDirs()
+      : [
+          '/Applications/Kiri.app/Contents/MacOS',
+          '/Applications/Kiri.app/Contents/Resources/bin',
+          path.join(os.homedir(), 'Applications/Kiri.app/Contents/MacOS'),
+          path.join(os.homedir(), 'Applications/Kiri.app/Contents/Resources/bin'),
+          path.join(os.homedir(), '.kiri/bin'),
+        ]
+  ).filter((d) => d && fs.existsSync(d));
 
   if (extraDirs.length > 0) {
     env.PATH = `${extraDirs.join(path.delimiter)}${path.delimiter}${env.PATH || ''}`;
@@ -199,23 +247,29 @@ async function restartMacosKiriDaemon(guestDir?: string): Promise<boolean> {
   let restarted = false;
 
   if (uid !== undefined) {
-    const kickRes = await runCmd(
-      'launchctl',
-      ['kickstart', '-k', `gui/${uid}/dev.kiri.daemon`],
-      { timeoutMs: 10_000 }
-    );
-    restarted = kickRes.ok;
+    const plistPath = path.join(os.homedir(), 'Library/LaunchAgents/dev.kiri.daemon.plist');
+    if (fs.existsSync(plistPath)) {
+      // `launchctl kickstart -k` reuses the cached in-memory plist; bootout+bootstrap
+      // forces launchd to reload our edited EnvironmentVariables from disk.
+      await runCmd('launchctl', ['bootout', `gui/${uid}/dev.kiri.daemon`], {
+        timeoutMs: 10_000,
+      });
+      await sleep(400);
+      const bootRes = await runCmd(
+        'launchctl',
+        ['bootstrap', `gui/${uid}`, plistPath],
+        { timeoutMs: 10_000 }
+      );
+      restarted = bootRes.ok;
+    }
 
     if (!restarted) {
-      const plistPath = path.join(os.homedir(), 'Library/LaunchAgents/dev.kiri.daemon.plist');
-      if (fs.existsSync(plistPath)) {
-        const bootRes = await runCmd(
-          'launchctl',
-          ['bootstrap', `gui/${uid}`, plistPath],
-          { timeoutMs: 10_000 }
-        );
-        restarted = bootRes.ok;
-      }
+      const kickRes = await runCmd(
+        'launchctl',
+        ['kickstart', '-k', `gui/${uid}/dev.kiri.daemon`],
+        { timeoutMs: 10_000 }
+      );
+      restarted = kickRes.ok;
     }
   }
 
@@ -242,6 +296,53 @@ async function restartMacosKiriDaemon(guestDir?: string): Promise<boolean> {
     });
     if (infoRes.ok) return true;
     await sleep(500);
+  }
+  return false;
+}
+
+async function startWindowsKiriDaemon(): Promise<boolean> {
+  const kiriBin = resolveKiriBinaryPath();
+  const kiriEnv = getKiriEnv();
+
+  // Cold-booting Kiri's WSL2 distribution after shutdown can take 15-30s
+  await runCmd(kiriBin, ['start'], { timeoutMs: 45_000, env: kiriEnv });
+
+  const infoCheck = await runCmd(kiriBin, ['info', '--format', '{{.ServerVersion}}'], {
+    timeoutMs: 6000,
+    env: kiriEnv,
+  });
+  if (infoCheck.ok) return true;
+
+  // Fallback: launch kiri-win.exe tray host if installed and engine is still waking up
+  const kiriWinCandidates = getWindowsKiriInstallDirs()
+    .map((dir) => path.join(dir, 'kiri-win.exe'))
+    .concat(path.join(path.dirname(kiriBin), '..', 'kiri-win.exe'));
+
+  for (const exe of kiriWinCandidates) {
+    if (fs.existsSync(exe)) {
+      try {
+        const child = spawn(exe, [], {
+          detached: true,
+          stdio: 'ignore',
+          env: kiriEnv,
+          windowsHide: true,
+        });
+        child.unref();
+        break;
+      } catch {
+        // ignore launcher errors and continue polling
+      }
+    }
+  }
+
+  const deadline = Date.now() + 25_000;
+  while (Date.now() < deadline) {
+    const res = await runCmd(kiriBin, ['info', '--format', '{{.ServerVersion}}'], {
+      timeoutMs: 4000,
+      env: kiriEnv,
+    });
+    if (res.ok) return true;
+    await sleep(1000);
   }
   return false;
 }
@@ -351,7 +452,28 @@ export async function autoStartKiriIfInstalled(): Promise<void> {
     timeoutMs: 3000,
     env: kiriEnv,
   });
-  if (checkInfo.ok) return;
+  if (checkInfo.ok) {
+    // Even if Kiri daemon is already running (e.g. started at macOS login without KIRI_GUEST_DIR),
+    // verify binderfs if a custom guest kernel was already configured and auto-heal by reloading LaunchAgent.
+    if (process.platform === 'darwin') {
+      const guestDir = config.paths.kiriGuestDir;
+      const kernelName = process.arch === 'arm64' ? 'Image' : 'bzImage';
+      if (fs.existsSync(path.join(guestDir, kernelName))) {
+        const probe = await runCmd(
+          kiriBin,
+          ['run', '--rm', 'alpine', 'sh', '-c', 'grep -qi binder /proc/filesystems && echo OK'],
+          { timeoutMs: 12_000, env: kiriEnv }
+        );
+        if (probe.ok && probe.stdout.includes('OK')) {
+          liveBinderVerifiedInProcess = true;
+        } else {
+          clearRuntimeState();
+          await restartMacosKiriDaemon(guestDir);
+        }
+      }
+    }
+    return;
+  }
   await configureKiriRuntime();
 }
 
@@ -382,6 +504,14 @@ async function configureKiriRuntimeImpl(): Promise<{
     if (!preCheck.ok) {
       await restartMacosKiriDaemon(kiriEnv.KIRI_GUEST_DIR);
     }
+  } else if (process.platform === 'win32') {
+    const preCheck = await runCmd(kiriBin, ['info', '--format', '{{.ServerVersion}}'], {
+      timeoutMs: 4000,
+      env: kiriEnv,
+    });
+    if (!preCheck.ok) {
+      await startWindowsKiriDaemon();
+    }
   } else {
     await runCmd(kiriBin, ['start'], { timeoutMs: 15_000, env: kiriEnv });
   }
@@ -390,7 +520,7 @@ async function configureKiriRuntimeImpl(): Promise<{
     env: kiriEnv,
   });
 
-  await runCmd('docker', ['context', 'use', 'kiri'], { timeoutMs: 5000 });
+  await runCmd('docker', ['context', 'use', 'kiri'], { timeoutMs: 5000, env: kiriEnv });
 
   const report = await runSystemCheck();
   if (infoRes.ok || report.containerRuntime.kiriRunning) {
@@ -415,7 +545,11 @@ function openExternalTarget(target: string): void {
     if (process.platform === 'darwin') {
       spawn('open', [target], { detached: true, stdio: 'ignore' }).unref();
     } else if (process.platform === 'win32') {
-      spawn('cmd', ['/c', 'start', '', target], { detached: true, stdio: 'ignore' }).unref();
+      spawn('cmd', ['/c', 'start', '', target], {
+        detached: true,
+        stdio: 'ignore',
+        windowsHide: true,
+      }).unref();
     } else {
       spawn('xdg-open', [target], { detached: true, stdio: 'ignore' }).unref();
     }
@@ -462,13 +596,13 @@ export async function installKiriRuntime(): Promise<{
     const archTokens =
       process.arch === 'arm64' ? ['arm64', 'aarch64'] : ['x86_64', 'amd64', 'x64'];
 
-    const findAsset = (exts: string[]) =>
+    const findAsset = (exts: string[], requireArch = true) =>
       assets.find((a) => {
         const name = (a.name || '').toLowerCase();
         const url = a.browser_download_url || '';
         if (!url || name.includes('lite')) return false;
         const hasExt = exts.some((ext) => name.endsWith(ext));
-        const hasArch = archTokens.some((tok) => name.includes(tok));
+        const hasArch = !requireArch || archTokens.some((tok) => name.includes(tok));
         return hasExt && hasArch;
       });
 
@@ -476,11 +610,11 @@ export async function installKiriRuntime(): Promise<{
       process.platform === 'darwin'
         ? findAsset(['.dmg'])
         : process.platform === 'win32'
-          ? findAsset(['.msi', '.exe'])
+          ? findAsset(['.msi', '.exe']) || findAsset(['.msi', '.exe'], false)
           : findAsset(['.deb', '.rpm', '.tar.gz']);
 
     if (!matched && process.platform === 'linux') {
-      matched = findAsset(['.deb', '.rpm', '.tar.gz']);
+      matched = findAsset(['.deb', '.rpm', '.tar.gz'], false);
     }
 
     if (!matched?.browser_download_url) {
@@ -524,7 +658,7 @@ export async function installKiriRuntime(): Promise<{
         process.platform === 'darwin'
           ? `Downloaded ${fileName} and opened the DMG installer. Drag Kiri to Applications, open Kiri once, then click Re-check.`
           : process.platform === 'win32'
-            ? `Downloaded ${fileName} and launched the installer. Finish setup, then click Re-check.`
+            ? `Downloaded ${fileName} and launched the installer. Finish setup (and open Kiri once so WSL2 initializes), then click Re-check.`
             : `Downloaded ${fileName} to ${outFile}. Install it, then click Re-check.`,
       report,
     };
@@ -626,20 +760,29 @@ export async function configureBinderSupport(): Promise<{
   if (process.platform === 'win32') {
     const kernelDir = path.join(config.paths.qaStudioHome, 'wsl-kernel');
     const kernelPath = path.join(kernelDir, 'bzImage');
+    const kernelSourceFile = path.join(kernelDir, '.kernel-source-url');
     fs.mkdirSync(kernelDir, { recursive: true });
 
-    if (!fs.existsSync(kernelPath)) {
-      if (!config.wslBinderKernelUrl) {
+    const wslBinderKernelUrl = getLatestWslBinderKernelUrl();
+    const recordedUrl = fs.existsSync(kernelSourceFile)
+      ? fs.readFileSync(kernelSourceFile, 'utf8').trim()
+      : '';
+    const hasValidKernelFile = fs.existsSync(kernelPath) && fs.statSync(kernelPath).size > 0;
+    const needsDownload =
+      !hasValidKernelFile || (Boolean(wslBinderKernelUrl) && recordedUrl !== wslBinderKernelUrl);
+
+    if (needsDownload) {
+      if (!wslBinderKernelUrl) {
         const report = await runSystemCheck();
         return {
           ok: false,
           message:
-            'Set WSL_BINDER_KERNEL_URL in .env (or place a binder-enabled WSL2 bzImage at ~/.qa-studio/wsl-kernel/bzImage) to auto-configure .wslconfig.',
+            `Set WSL_BINDER_KERNEL_URL in .env (or place a binder-enabled WSL2 bzImage at ${kernelPath}) to auto-configure .wslconfig.`,
           report,
         };
       }
 
-      const res = await fetch(config.wslBinderKernelUrl, {
+      const res = await fetch(wslBinderKernelUrl, {
         redirect: 'follow',
         signal: AbortSignal.timeout(120_000),
       });
@@ -647,21 +790,28 @@ export async function configureBinderSupport(): Promise<{
         throw new Error(`Failed to download WSL2 binder kernel (HTTP ${res.status}).`);
       }
       const buf = Buffer.from(await res.arrayBuffer());
-      fs.writeFileSync(kernelPath, buf);
+      if (buf.length === 0) {
+        throw new Error('Downloaded WSL2 binder kernel is empty.');
+      }
+      const tmpTarget = `${kernelPath}.tmp`;
+      fs.writeFileSync(tmpTarget, buf);
+      fs.renameSync(tmpTarget, kernelPath);
+      fs.writeFileSync(kernelSourceFile, `${wslBinderKernelUrl}\n`, 'utf8');
     }
 
     const wslConfigPath = path.join(os.homedir(), '.wslconfig');
     upsertWslConfigKernel(wslConfigPath, kernelPath);
 
-    await runCmd('wsl', ['--shutdown'], { timeoutMs: 15_000 });
-    await runCmd(config.kiriBinary, ['start'], { timeoutMs: 15_000 });
+    clearRuntimeState();
+    await runCmd('wsl', ['--shutdown'], { timeoutMs: 20_000 });
+    await startWindowsKiriDaemon();
 
     const report = await runSystemCheck();
     return {
       ok: report.kernelModulesReady.ready,
       message: report.kernelModulesReady.ready
         ? `Updated ${wslConfigPath} with binder-enabled WSL2 kernel and restarted WSL2 + Kiri.`
-        : `Updated ${wslConfigPath} and restarted WSL2. Re-check once Kiri finishes waking up.`,
+        : `Updated ${wslConfigPath} and restarted WSL2, but binderfs was still not detected. Ensure the bzImage has CONFIG_ANDROID_BINDERFS=y and click Re-check.`,
       report,
     };
   }
@@ -801,7 +951,8 @@ async function checkKernelModules(
   runtime: ContainerRuntimeStatus
 ): Promise<KernelModulesStatus> {
   // On macOS / Windows with Kiri running, check binder directly inside the Kiri guest kernel
-  // Uses ~/.qa-studio/runtime-state.json cache so repeated launches return instantly (<20ms)
+  // Uses in-process flag + ~/.qa-studio/runtime-state.json so repeated polls in the same session are instant (<20ms),
+  // while always running a real guest probe once after app startup / reboot.
   if (process.platform !== 'linux') {
     if (runtime.engine === 'kiri' && runtime.kiriRunning) {
       const expectedKernelPath =
@@ -811,6 +962,7 @@ async function checkKernelModules(
 
       const cached = readRuntimeState();
       const cacheValid =
+        liveBinderVerifiedInProcess &&
         cached &&
         cached.engine === 'kiri' &&
         cached.binderVerified &&
@@ -833,11 +985,12 @@ async function checkKernelModules(
       const probe = await runCmd(
         runtime.binary,
         ['run', '--rm', 'alpine', 'sh', '-c', 'grep -qi binder /proc/filesystems && echo OK'],
-        { timeoutMs: 8000, env: getKiriEnv() }
+        { timeoutMs: 30_000, env: getKiriEnv() }
       );
       const guestBinder = probe.ok && probe.stdout.includes('OK');
 
       if (guestBinder) {
+        liveBinderVerifiedInProcess = true;
         writeRuntimeState({
           engine: 'kiri',
           kiriVersion: runtime.kiriVersion,
@@ -857,6 +1010,9 @@ async function checkKernelModules(
         };
       }
 
+      // Live guest VM lacks binderfs (e.g. Kiri daemon started without KIRI_GUEST_DIR after reboot)
+      clearRuntimeState();
+
       const fixCommands =
         process.platform === 'darwin'
           ? [
@@ -864,7 +1020,7 @@ async function checkKernelModules(
               '# Then click "Auto-Configure Kiri Guest Kernel (KIRI_GUEST_DIR)" above.',
             ]
           : [
-              '# Windows Kiri uses WSL2 kernel — set WSL_BINDER_KERNEL_URL in .env and click Auto-Configure above',
+              '# Windows Kiri uses WSL2 kernel — set WSL_BINDER_KERNEL_URL in .env or place bzImage in ~/.qa-studio/wsl-kernel/',
               'wsl --shutdown',
             ];
 
@@ -1013,7 +1169,11 @@ export async function runSystemCheck(): Promise<SystemCheckReport> {
   const [containerRuntime, adbVersion, maestroVer] = await Promise.all([
     detectContainerRuntime(),
     runCmd('adb', ['version'], { timeoutMs: 5000 }),
-    runCmd('maestro', ['--version'], { timeoutMs: 4000, env: getHostToolEnv() }),
+    runCmd('maestro', ['--version'], {
+      timeoutMs: 4000,
+      env: getHostToolEnv(),
+      shell: platform === 'win32',
+    }),
   ]);
 
   const kernelModulesReady = await checkKernelModules(isWsl, containerRuntime);
@@ -1026,7 +1186,7 @@ export async function runSystemCheck(): Promise<SystemCheckReport> {
   const readyForDocker =
     dockerAvailable && adbAvailable && (!kernelModulesReady.applicable || kernelModulesReady.ready);
 
-  // Recommend Container Mode ('docker') whenever Kiri or Docker is ready with binder (including macOS Kiri fork!)
+  // Recommend Container Mode ('docker') whenever Kiri or Docker is ready with binder (including macOS/Windows Kiri!)
   const recommendedMode: RuntimeMode =
     dockerAvailable && (platform === 'linux' || kernelModulesReady.ready) ? 'docker' : 'direct-adb';
 

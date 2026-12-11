@@ -175,7 +175,7 @@ export async function startContainerRuntime(): Promise<{
     ];
     for (const exe of dockerDesktopPaths) {
       if (fs.existsSync(exe)) {
-        spawn(exe, [], { detached: true, stdio: 'ignore' }).unref();
+        spawn(exe, [], { detached: true, stdio: 'ignore', windowsHide: true }).unref();
         if (await pollRuntimeReady('docker', process.env, 45_000)) {
           return {
             ok: true,
@@ -297,6 +297,7 @@ export async function streamImagePullProgress(image: string, res: Response): Pro
     const child = spawn(activeRuntime.binary, ['pull', image], {
       env,
       stdio: ['ignore', 'pipe', 'pipe'],
+      windowsHide: true,
     });
 
     let currentPercent = 18;
@@ -676,7 +677,8 @@ export async function startMitmproxyService(): Promise<{
   }
 
   // Fallback: check local mitmweb binary on host (for Direct ADB users without Docker)
-  const localMitm = await runCmd('which', ['mitmweb'], { timeoutMs: 3000 });
+  const locateCmd = process.platform === 'win32' ? 'where' : 'which';
+  const localMitm = await runCmd(locateCmd, ['mitmweb'], { timeoutMs: 3000 });
   if (localMitm.ok) {
     await mitmWebProxyService.ensureStarted();
     spawn(
@@ -692,7 +694,12 @@ export async function startMitmproxyService(): Promise<{
         '--set',
         `web_password=${config.mitmWebPassword}`,
       ],
-      { detached: true, stdio: 'ignore' }
+      {
+        detached: true,
+        stdio: 'ignore',
+        shell: process.platform === 'win32',
+        windowsHide: true,
+      }
     ).unref();
     await pollMitmUpstreamReady(8000);
     return {
@@ -706,6 +713,6 @@ export async function startMitmproxyService(): Promise<{
     ok: false,
     mode: 'unavailable',
     message:
-      'No container runtime or local mitmweb binary found. Install mitmproxy (`brew install mitmproxy`) or start Docker/Kiri.',
+      'No container runtime or local mitmweb binary found. Install mitmproxy (`brew install mitmproxy` or `pipx install mitmproxy`) or start Docker/Kiri.',
   };
 }

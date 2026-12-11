@@ -69,6 +69,12 @@ jobs:
         shell: bash
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GUMROAD_PRODUCT_ID: ${{ vars.GUMROAD_PRODUCT_ID || secrets.GUMROAD_PRODUCT_ID }}
+          GUMROAD_PRODUCT_PERMALINK: ${{ vars.GUMROAD_PRODUCT_PERMALINK || secrets.GUMROAD_PRODUCT_PERMALINK }}
+          GUMROAD_CHECKOUT_URL: ${{ vars.GUMROAD_CHECKOUT_URL || secrets.GUMROAD_CHECKOUT_URL }}
+          GOOGLE_OAUTH_CLIENT_ID: ${{ vars.GOOGLE_OAUTH_CLIENT_ID || secrets.GOOGLE_OAUTH_CLIENT_ID }}
+          MACOS_BINDER_KERNEL_URL: ${{ vars.MACOS_BINDER_KERNEL_URL }}
+          WSL_BINDER_KERNEL_URL: ${{ vars.WSL_BINDER_KERNEL_URL }}
         run: |
           for triple in ${{ matrix.sidecar_targets }}; do
             node scripts/fetch-platform-tools.js --target "$triple"

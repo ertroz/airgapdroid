@@ -5,6 +5,7 @@ import path from 'node:path';
 import { promisify } from 'node:util';
 import { config, ensureStudioDirectories } from '../config.js';
 import type { TestReport, TestStep, TestStepResult, TestSuite } from '../types.js';
+import { getAdbBinary } from '../utils/adb.js';
 import { runCmd, sleep } from '../utils/shell.js';
 import { logcatService } from './logcatService.js';
 import { getActiveSession } from './sessionService.js';
@@ -144,11 +145,16 @@ async function captureDeviceScreenshot(serial: string, reportId: string, stepIdx
   const fileName = `${reportId}-step-${stepIdx + 1}.png`;
   const targetPath = path.join(screenshotsDir, fileName);
 
-  const { stdout } = await execFileBinaryAsync('adb', ['-s', serial, 'exec-out', 'screencap', '-p'], {
-    encoding: 'buffer',
-    maxBuffer: 25 * 1024 * 1024,
-    timeout: 15_000,
-  });
+  const { stdout } = await execFileBinaryAsync(
+    getAdbBinary(),
+    ['-s', serial, 'exec-out', 'screencap', '-p'],
+    {
+      encoding: 'buffer',
+      maxBuffer: 25 * 1024 * 1024,
+      timeout: 15_000,
+      windowsHide: true,
+    }
+  );
 
   if (!stdout || stdout.length < 64) {
     throw new Error('Empty screenshot buffer returned by device.');

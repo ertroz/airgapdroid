@@ -14,7 +14,7 @@ export interface CommandResult {
 export async function runCmd(
   command: string,
   args: string[] = [],
-  options: { timeoutMs?: number; env?: NodeJS.ProcessEnv } = {}
+  options: { timeoutMs?: number; env?: NodeJS.ProcessEnv; shell?: boolean } = {}
 ): Promise<CommandResult> {
   const timeoutMs = options.timeoutMs ?? 20_000;
   const resolvedCmd = command === 'adb' ? getAdbBinary() : command;
@@ -23,6 +23,8 @@ export async function runCmd(
       timeout: timeoutMs,
       maxBuffer: 10 * 1024 * 1024,
       env: options.env ?? process.env,
+      shell: options.shell ?? false,
+      windowsHide: true,
     });
     return {
       ok: true,
