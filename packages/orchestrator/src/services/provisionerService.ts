@@ -653,6 +653,8 @@ export async function startMitmproxyService(): Promise<{
         '--no-web-open-browser',
         '--set',
         `web_password=${config.mitmWebPassword}`,
+        '--set',
+        'ssl_insecure=true',
       ],
       { timeoutMs: 60_000, env }
     );
@@ -693,6 +695,8 @@ export async function startMitmproxyService(): Promise<{
         '--no-web-open-browser',
         '--set',
         `web_password=${config.mitmWebPassword}`,
+        '--set',
+        'ssl_insecure=true',
       ],
       {
         detached: true,

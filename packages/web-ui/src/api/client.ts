@@ -121,10 +121,16 @@ export const api = {
     androidVersion?: AndroidVersion;
     deviceSerial?: string;
     proxyHost?: string;
+    proxyEnabled?: boolean;
   }) =>
     request<ActiveSession>('/api/session/start', {
       method: 'POST',
       body: JSON.stringify(payload),
+    }),
+  setSessionProxy: (enabled: boolean) =>
+    request<ActiveSession>('/api/session/proxy', {
+      method: 'POST',
+      body: JSON.stringify({ enabled }),
     }),
   stopSession: () =>
     request<{ stopped: boolean; session: ActiveSession }>('/api/session/stop', {

@@ -58,6 +58,7 @@ export function App() {
   const [license, setLicense] = useState<LicenseStatus | null>(null);
   const [session, setSession] = useState<ActiveSession>(INITIAL_SESSION);
   const [sessionBusy, setSessionBusy] = useState(false);
+  const [proxyBusy, setProxyBusy] = useState(false);
 
   const [mode, setMode] = useState<RuntimeMode>('docker');
   const [androidVersion, setAndroidVersion] = useState<AndroidVersion>('14');
@@ -333,6 +334,25 @@ export function App() {
     }
   };
 
+  const handleToggleSessionProxy = async (enabled: boolean) => {
+    setProxyBusy(true);
+    try {
+      const updated = await api.setSessionProxy(enabled);
+      setSession(updated);
+      notify(
+        enabled ? 'success' : 'info',
+        enabled ? 'mitmproxy Enabled' : 'Proxy Bypassed (Direct VPN)',
+        enabled
+          ? `Traffic routed through ${updated.proxyHost}:${updated.proxyPort}.`
+          : 'Device connects directly via host/VPN network without mitmproxy interception.'
+      );
+    } catch (err) {
+      notify('error', 'Failed to Toggle Proxy', err instanceof Error ? err.message : undefined);
+    } finally {
+      setProxyBusy(false);
+    }
+  };
+
   const handleEnableDemoPro = async () => {
     try {
       const res = await api.activateLicense({ demoPreview: true });
@@ -542,10 +562,18 @@ export function App() {
               <span className="text-[#6B7280]">Proxy</span>
               <span
                 className={`font-mono font-medium ${
-                  session.active && session.proxyConfigured ? 'text-[#1F7A3E]' : 'text-[#6B7280]'
+                  session.active
+                    ? session.proxyConfigured
+                      ? 'text-[#1F7A3E]'
+                      : 'text-amber-700'
+                    : 'text-[#6B7280]'
                 }`}
               >
-                {session.proxyHost ? `${session.proxyHost}:${session.proxyPort}` : `:${session.proxyPort}`}
+                {session.active && !session.proxyConfigured
+                  ? 'Bypassed (Direct)'
+                  : session.proxyHost
+                    ? `${session.proxyHost}:${session.proxyPort}`
+                    : `:${session.proxyPort}`}
               </span>
             </div>
             <div className="hidden h-3.5 w-px bg-[#E5E7EB] md:block" />
@@ -579,11 +607,13 @@ export function App() {
       <WorkspaceSplitView
         session={session}
         sessionBusy={sessionBusy}
+        proxyBusy={proxyBusy}
         mode={mode}
         androidVersion={androidVersion}
         selectedSerial={selectedSerial}
         license={license}
         onStartSession={() => void handleStartSession()}
+        onToggleProxy={(enabled) => void handleToggleSessionProxy(enabled)}
         onOpenLicense={() => setLicenseModalOpen(true)}
         onEnableDemoPro={() => void handleEnableDemoPro()}
         onBugReportReady={(rep) => setExportedBugReport(rep)}

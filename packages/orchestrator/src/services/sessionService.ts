@@ -24,6 +24,7 @@ import {
 
 const SUPPORTED_VERSIONS: AndroidVersion[] = ['11', '12', '13', '14'];
 const REDROID_ADB_SERIAL = '127.0.0.1:5555';
+const PROXY_EXCLUSION_LIST = '127.0.0.1,localhost';
 
 export function resolveRedroidImage(androidVersion: AndroidVersion): string {
   // Apple Silicon lacks 32-bit ARM (aarch32) execution; use 64-bit-only Redroid images where available
@@ -117,6 +118,87 @@ async function waitForAdbDeviceReady(
   return false;
 }
 
+async function injectCertIntoStore(
+  serial: string,
+  cert: { fullPath: string; fileName: string },
+  storeDir: string,
+  tmpDir: string,
+  propagateMountNamespaces: boolean
+): Promise<{ ok: boolean; method: string; error?: string }> {
+  const targetPath = `${storeDir}/${cert.fileName}`;
+  const pushRes = await runCmd('adb', ['-s', serial, 'push', cert.fullPath, targetPath], {
+    timeoutMs: 10_000,
+  });
+
+  if (pushRes.ok) {
+    await runCmd(
+      'adb',
+      [
+        '-s',
+        serial,
+        'shell',
+        `chmod 644 ${targetPath} && (chcon u:object_r:system_security_cacerts_file:s0 ${targetPath} 2>/dev/null || true)`,
+      ],
+      { timeoutMs: 5000 }
+    );
+    return { ok: true, method: `direct (${storeDir})` };
+  }
+
+  // Fallback for read-only /system or APEX mounts (e.g., Android 14 APEX / overlayfs)
+  const prepScript = [
+    `rm -rf ${tmpDir}`,
+    `mkdir -p ${tmpDir}`,
+    `cp ${storeDir}/* ${tmpDir}/ 2>/dev/null || true`,
+  ].join(' && ');
+  await runCmd('adb', ['-s', serial, 'shell', prepScript], { timeoutMs: 8000 });
+
+  const tmpCertPath = `${tmpDir}/${cert.fileName}`;
+  const pushTmp = await runCmd('adb', ['-s', serial, 'push', cert.fullPath, tmpCertPath], {
+    timeoutMs: 10_000,
+  });
+
+  if (!pushTmp.ok) {
+    return {
+      ok: false,
+      method: `tmpfs (${storeDir})`,
+      error: pushTmp.stderr || pushRes.stderr || 'read-only filesystem',
+    };
+  }
+
+  const mountScriptLines = [
+    `chmod 644 ${tmpCertPath}`,
+    `mount -t tmpfs tmpfs ${storeDir}`,
+    `cp ${tmpDir}/* ${storeDir}/`,
+    `chmod 644 ${storeDir}/*`,
+    `chcon u:object_r:system_security_cacerts_file:s0 ${storeDir}/* 2>/dev/null || true`,
+  ];
+
+  if (propagateMountNamespaces) {
+    // Propagate the tmpfs CA mount to zygote / system_server namespaces on Android 14+
+    mountScriptLines.push(
+      `if command -v nsenter >/dev/null 2>&1; then ` +
+        `for p in $(pidof zygote zygote64 system_server 2>/dev/null); do ` +
+        `nsenter --mount=/proc/$p/ns/mnt -- sh -c "mount -t tmpfs tmpfs ${storeDir} && cp ${tmpDir}/* ${storeDir}/ && chmod 644 ${storeDir}/* && (chcon u:object_r:system_security_cacerts_file:s0 ${storeDir}/* 2>/dev/null || true)" 2>/dev/null || true; ` +
+        `done; ` +
+        `fi`
+    );
+  }
+
+  const bindRes = await runCmd('adb', ['-s', serial, 'shell', mountScriptLines.join(' && ')], {
+    timeoutMs: 12_000,
+  });
+
+  if (bindRes.ok) {
+    return { ok: true, method: `tmpfs overlay (${storeDir})` };
+  }
+
+  return {
+    ok: false,
+    method: `tmpfs (${storeDir})`,
+    error: bindRes.stderr || pushRes.stderr || 'mount failed',
+  };
+}
+
 async function injectAndroidSystemCaCert(
   serial: string
 ): Promise<{ injected: boolean; status: SessionAutomationStep['status']; detail: string }> {
@@ -136,56 +218,160 @@ async function injectAndroidSystemCaCert(
 
   await runCmd('adb', ['-s', serial, 'remount'], { timeoutMs: 8000 });
 
-  const targetPath = `/system/etc/security/cacerts/${cert.fileName}`;
-  const pushRes = await runCmd('adb', ['-s', serial, 'push', cert.fullPath, targetPath], {
-    timeoutMs: 10_000,
-  });
-
-  if (pushRes.ok) {
-    await runCmd('adb', ['-s', serial, 'shell', `chmod 644 ${targetPath}`], {
-      timeoutMs: 5000,
-    });
-    return {
-      injected: true,
-      status: 'ok',
-      detail: `Injected ${cert.fileName} into /system/etc/security/cacerts/ (chmod 644).`,
-    };
-  }
-
-  // Fallback for read-only /system (e.g., Android 14 APEX / overlayfs): mount tmpfs over cacerts preserving existing CAs
-  const fallbackScript = [
-    'mkdir -p /data/local/tmp/qa-cacerts',
-    'cp /system/etc/security/cacerts/* /data/local/tmp/qa-cacerts/ 2>/dev/null || true',
-  ].join(' && ');
-
-  await runCmd('adb', ['-s', serial, 'shell', fallbackScript], { timeoutMs: 8000 });
-  const pushTmp = await runCmd(
-    'adb',
-    ['-s', serial, 'push', cert.fullPath, `/data/local/tmp/qa-cacerts/${cert.fileName}`],
-    { timeoutMs: 10_000 }
+  const systemRes = await injectCertIntoStore(
+    serial,
+    cert,
+    '/system/etc/security/cacerts',
+    '/data/local/tmp/qa-cacerts',
+    false
   );
 
-  if (pushTmp.ok) {
-    const bindCmd = [
-      `chmod 644 /data/local/tmp/qa-cacerts/${cert.fileName}`,
-      'mount -t tmpfs tmpfs /system/etc/security/cacerts',
-      'cp /data/local/tmp/qa-cacerts/* /system/etc/security/cacerts/',
-      'chmod 644 /system/etc/security/cacerts/*',
-    ].join(' && ');
-    const bindRes = await runCmd('adb', ['-s', serial, 'shell', bindCmd], { timeoutMs: 10_000 });
-    if (bindRes.ok) {
+  // Android 14+ (API 34+) Conscrypt reads system CAs from /apex/com.android.conscrypt/cacerts
+  const apexCheck = await runCmd(
+    'adb',
+    ['-s', serial, 'shell', '[ -d /apex/com.android.conscrypt/cacerts ] && echo yes || echo no'],
+    { timeoutMs: 5000 }
+  );
+  const hasApexStore = apexCheck.ok && apexCheck.stdout.includes('yes');
+
+  if (!hasApexStore) {
+    if (systemRes.ok) {
       return {
         injected: true,
         status: 'ok',
-        detail: `Injected ${cert.fileName} via tmpfs overlay onto /system/etc/security/cacerts/ (chmod 644).`,
+        detail: `Injected ${cert.fileName} into ${systemRes.method} (chmod 644).`,
       };
     }
+    return {
+      injected: false,
+      status: 'warning',
+      detail: `Could not write CA certificate to /system/etc/security/cacerts/: ${systemRes.error}.`,
+    };
+  }
+
+  const apexRes = await injectCertIntoStore(
+    serial,
+    cert,
+    '/apex/com.android.conscrypt/cacerts',
+    '/data/local/tmp/qa-apex-cacerts',
+    true
+  );
+
+  if (systemRes.ok && apexRes.ok) {
+    return {
+      injected: true,
+      status: 'ok',
+      detail: `Injected ${cert.fileName} into /system/etc/security/cacerts and Android 14+ APEX ${apexRes.method}.`,
+    };
+  }
+
+  if (apexRes.ok || systemRes.ok) {
+    return {
+      injected: true,
+      status: apexRes.ok ? 'ok' : 'warning',
+      detail: apexRes.ok
+        ? `Injected ${cert.fileName} into Android 14+ APEX ${apexRes.method} (/system skipped: ${systemRes.error}).`
+        : `Injected ${cert.fileName} into ${systemRes.method}, but Android 14+ APEX failed (${apexRes.error}).`,
+    };
   }
 
   return {
     injected: false,
     status: 'warning',
-    detail: `Could not write CA certificate to /system/etc/security/cacerts/: ${pushRes.stderr || 'read-only filesystem'}.`,
+    detail: `Could not inject CA certificate into system or APEX stores: ${apexRes.error || systemRes.error}.`,
+  };
+}
+
+async function applyDeviceHttpProxy(
+  serial: string,
+  proxyHost: string,
+  enabled: boolean
+): Promise<{ ok: boolean; detail: string }> {
+  if (enabled) {
+    const proxyTarget = `${proxyHost}:${config.mitmProxyPort}`;
+    const proxyRes = await runCmd(
+      'adb',
+      ['-s', serial, 'shell', 'settings', 'put', 'global', 'http_proxy', proxyTarget],
+      { timeoutMs: 8000 }
+    );
+    await runCmd(
+      'adb',
+      [
+        '-s',
+        serial,
+        'shell',
+        'settings',
+        'put',
+        'global',
+        'global_http_proxy_exclusion_list',
+        PROXY_EXCLUSION_LIST,
+      ],
+      { timeoutMs: 6000 }
+    );
+    return {
+      ok: proxyRes.ok,
+      detail: proxyRes.ok
+        ? `Configured global http_proxy to ${proxyTarget} (excluding ${PROXY_EXCLUSION_LIST}; inspect in mitmweb on :${config.mitmWebPort}).`
+        : `Could not configure global http_proxy: ${proxyRes.stderr}`,
+    };
+  }
+
+  const resetProxy = await runCmd(
+    'adb',
+    ['-s', serial, 'shell', 'settings', 'put', 'global', 'http_proxy', ':0'],
+    { timeoutMs: 6000 }
+  );
+  await runCmd('adb', ['-s', serial, 'shell', 'settings', 'delete', 'global', 'http_proxy'], {
+    timeoutMs: 6000,
+  });
+  await runCmd(
+    'adb',
+    ['-s', serial, 'shell', 'settings', 'delete', 'global', 'global_http_proxy_exclusion_list'],
+    { timeoutMs: 6000 }
+  );
+  return {
+    ok: resetProxy.ok,
+    detail: resetProxy.ok
+      ? `Bypassed HTTP proxy on ${serial} (direct host/VPN routing active).`
+      : `Proxy reset skipped or device offline (${resetProxy.stderr}).`,
+  };
+}
+
+/**
+ * Redroid defaults to hardcoded 8.8.8.8 + Private DNS (DoT 853), which bypasses
+ * host/laptop VPN split-DNS whenever traffic does not go through mitmproxy
+ * (e.g., native sockets, gRPC, or proxy-bypassed SSL-pinned APKs).
+ * Redirect outbound port 53 to the container bridge gateway DNS (e.g. 172.17.0.1).
+ */
+async function configureRedroidVpnDns(serial: string): Promise<SessionAutomationStep> {
+  const dnsScript = [
+    'settings put global private_dns_mode off',
+    'settings delete global private_dns_specifier 2>/dev/null || true',
+    'GW=$(ip route show table all 2>/dev/null | sed -n "s/^default via \\([0-9.]*\\).*/\\1/p" | head -n 1)',
+    'if [ -z "$GW" ] && [ -f /etc/resolv.conf ]; then GW=$(sed -n "s/^nameserver[[:space:]]\\+\\([0-9.]*\\).*/\\1/p" /etc/resolv.conf | grep -v "^127\\." | head -n 1); fi',
+    'if [ -z "$GW" ]; then echo "NO_GATEWAY"; exit 1; fi',
+    'iptables -t nat -N QA_VPN_DNS 2>/dev/null || true',
+    'iptables -t nat -F QA_VPN_DNS',
+    'iptables -t nat -C OUTPUT -j QA_VPN_DNS 2>/dev/null || iptables -t nat -A OUTPUT -j QA_VPN_DNS',
+    'iptables -t nat -A QA_VPN_DNS -p udp --dport 53 ! -d "$GW" -j DNAT --to-destination "$GW:53"',
+    'iptables -t nat -A QA_VPN_DNS -p tcp --dport 53 ! -d "$GW" -j DNAT --to-destination "$GW:53"',
+    'echo "QA_DNS_GW=$GW"',
+  ].join('; ');
+
+  const res = await runCmd('adb', ['-s', serial, 'shell', dnsScript], { timeoutMs: 8000 });
+  const gwMatch = res.stdout.match(/QA_DNS_GW=([0-9.]+)/);
+  if (res.ok && gwMatch) {
+    return {
+      step: 'VPN-Aware DNS Forwarding',
+      status: 'ok',
+      detail: `Disabled Private DNS and forwarded Redroid DNS (:53) to host/VPN bridge DNS (${gwMatch[1]}).`,
+    };
+  }
+
+  return {
+    step: 'VPN-Aware DNS Forwarding',
+    status: 'warning',
+    detail: `Could not apply iptables DNS forwarding (${res.stderr || res.stdout || 'unsupported kernel nat'}); proxy-based DNS still works.`,
   };
 }
 
@@ -194,8 +380,10 @@ export async function startSession(params: {
   androidVersion?: AndroidVersion;
   deviceSerial?: string;
   proxyHost?: string;
+  proxyEnabled?: boolean;
 }): Promise<ActiveSession> {
   const { mode } = params;
+  const proxyEnabled = params.proxyEnabled !== false;
   const automations: SessionAutomationStep[] = [];
 
   if (mode !== 'docker' && mode !== 'direct-adb') {
@@ -348,29 +536,28 @@ export async function startSession(params: {
       : `Could not set ADB reverse 8081: ${reverseRes.stderr}`,
   });
 
-  // Automation 2: Inject Global HTTP Proxy pointing to mitmproxy (:8080)
-  const proxyHost = params.proxyHost?.trim() || detectHostProxyIp(mode, activeEngine ?? 'kiri');
-  const proxyTarget = `${proxyHost}:${config.mitmProxyPort}`;
-  const proxyRes = await runCmd(
-    'adb',
-    ['-s', serial, 'shell', 'settings', 'put', 'global', 'http_proxy', proxyTarget],
-    { timeoutMs: 8000 }
-  );
-  const proxyConfigured = proxyRes.ok;
-  automations.push({
-    step: 'Global HTTP Proxy (8080)',
-    status: proxyConfigured ? 'ok' : 'warning',
-    detail: proxyConfigured
-      ? `Configured global http_proxy to ${proxyTarget} (inspect in mitmweb on :${config.mitmWebPort}).`
-      : `Could not configure global http_proxy: ${proxyRes.stderr}`,
-  });
-
-  // Automation 3: Auto SSL CA Cert Injection for rooted devices (e.g., Redroid)
+  // Automation 2: Auto SSL CA Cert Injection for rooted devices (e.g., Redroid, incl. Android 14+ APEX)
   const certResult = await injectAndroidSystemCaCert(serial);
   automations.push({
     step: 'HTTPS CA Certificate Injection',
     status: certResult.status,
     detail: certResult.detail,
+  });
+
+  // Automation 2b: Forward Redroid DNS (8.8.8.8) to host/VPN bridge DNS so VPN split-DNS works even without proxy
+  if (mode === 'docker') {
+    const dnsStep = await configureRedroidVpnDns(serial);
+    automations.push(dnsStep);
+  }
+
+  // Automation 3: Inject Global HTTP Proxy pointing to mitmproxy (:8080) with localhost exclusion
+  const proxyHost = params.proxyHost?.trim() || detectHostProxyIp(mode, activeEngine ?? 'kiri');
+  const proxyApply = await applyDeviceHttpProxy(serial, proxyHost, proxyEnabled);
+  const proxyConfigured = proxyEnabled && proxyApply.ok;
+  automations.push({
+    step: 'Global HTTP Proxy (8080)',
+    status: proxyEnabled ? (proxyApply.ok ? 'ok' : 'warning') : 'skipped',
+    detail: proxyApply.detail,
   });
 
   // Automation 4: Ensure ws-scrcpy (:8000) and mitmweb (:8082) sidecar services are running
@@ -414,6 +601,39 @@ export async function startSession(params: {
   return getActiveSession();
 }
 
+export async function setSessionProxyEnabled(enabled: boolean): Promise<ActiveSession> {
+  if (!currentSession.active || !currentSession.deviceSerial) {
+    throw new Error('No active session. Start a device session first.');
+  }
+
+  const serial = currentSession.deviceSerial;
+  const mode = currentSession.mode ?? 'docker';
+  const proxyHost =
+    currentSession.proxyHost?.trim() ||
+    detectHostProxyIp(mode, currentSession.containerEngine ?? 'kiri');
+
+  const res = await applyDeviceHttpProxy(serial, proxyHost, enabled);
+  if (enabled && !res.ok) {
+    throw new Error(res.detail);
+  }
+
+  currentSession = {
+    ...currentSession,
+    proxyHost,
+    proxyConfigured: enabled ? res.ok : false,
+    automations: [
+      ...currentSession.automations.filter((a) => a.step !== 'Global HTTP Proxy (8080)'),
+      {
+        step: 'Global HTTP Proxy (8080)',
+        status: enabled ? (res.ok ? 'ok' : 'warning') : 'skipped',
+        detail: res.detail,
+      },
+    ],
+  };
+
+  return getActiveSession();
+}
+
 export async function stopSession(): Promise<{
   stopped: boolean;
   steps: SessionAutomationStep[];
@@ -429,20 +649,13 @@ export async function stopSession(): Promise<{
 
   if (serial) {
     // Reset global HTTP proxy to :0 so device internet works normally again
-    const resetProxy = await runCmd(
-      'adb',
-      ['-s', serial, 'shell', 'settings', 'put', 'global', 'http_proxy', ':0'],
-      { timeoutMs: 6000 }
-    );
-    await runCmd('adb', ['-s', serial, 'shell', 'settings', 'delete', 'global', 'http_proxy'], {
-      timeoutMs: 6000,
-    });
+    const resetProxy = await applyDeviceHttpProxy(serial, '', false);
     steps.push({
       step: 'Reset HTTP Proxy',
       status: resetProxy.ok ? 'ok' : 'warning',
       detail: resetProxy.ok
         ? `Reset global http_proxy to :0 on ${serial}.`
-        : `Proxy reset skipped or device already offline (${resetProxy.stderr}).`,
+        : resetProxy.detail,
     });
 
     // Remove reverse port mapping

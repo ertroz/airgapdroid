@@ -22,6 +22,7 @@ import { activateLicense, getLicenseStatus, reverifyLicense } from '../services/
 import {
   getActiveSession,
   resolveRedroidImage,
+  setSessionProxyEnabled,
   startSession,
   stopSession,
 } from '../services/sessionService.js';
@@ -297,13 +298,34 @@ export function createApiRouter(): Router {
 
   router.post('/session/start', async (req, res, next) => {
     try {
-      const { mode, androidVersion, deviceSerial, proxyHost } = req.body as {
+      const { mode, androidVersion, deviceSerial, proxyHost, proxyEnabled } = req.body as {
         mode: RuntimeMode;
         androidVersion?: AndroidVersion;
         deviceSerial?: string;
         proxyHost?: string;
+        proxyEnabled?: boolean;
       };
-      const session = await startSession({ mode, androidVersion, deviceSerial, proxyHost });
+      const session = await startSession({
+        mode,
+        androidVersion,
+        deviceSerial,
+        proxyHost,
+        proxyEnabled,
+      });
+      res.json(session);
+    } catch (err) {
+      next(err);
+    }
+  });
+
+  router.post('/session/proxy', async (req, res, next) => {
+    try {
+      const { enabled } = req.body as { enabled?: boolean };
+      if (typeof enabled !== 'boolean') {
+        res.status(400).json({ error: 'Boolean "enabled" field is required.' });
+        return;
+      }
+      const session = await setSessionProxyEnabled(enabled);
       res.json(session);
     } catch (err) {
       next(err);

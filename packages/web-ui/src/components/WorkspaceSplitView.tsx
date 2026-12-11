@@ -16,11 +16,13 @@ import {
   Play,
   RefreshCw,
   Save,
+  ShieldOff,
   Smartphone,
   Sparkles,
   Square,
   Trash2,
   Video,
+  Wifi,
   X,
   XCircle,
 } from 'lucide-react';
@@ -80,11 +82,13 @@ const MITM_FILTER_PRESETS: Array<{
 interface WorkspaceSplitViewProps {
   session: ActiveSession;
   sessionBusy: boolean;
+  proxyBusy?: boolean;
   mode: RuntimeMode;
   androidVersion: AndroidVersion;
   selectedSerial: string;
   license: LicenseStatus | null;
   onStartSession: () => void;
+  onToggleProxy?: (enabled: boolean) => void;
   onOpenLicense: () => void;
   onEnableDemoPro: () => void;
   onBugReportReady: (report: ExportedBugReport) => void;
@@ -94,11 +98,13 @@ interface WorkspaceSplitViewProps {
 export function WorkspaceSplitView({
   session,
   sessionBusy,
+  proxyBusy = false,
   mode,
   androidVersion,
   selectedSerial,
   license,
   onStartSession,
+  onToggleProxy,
   onOpenLicense,
   onEnableDemoPro,
   onBugReportReady,
@@ -558,6 +564,32 @@ export function WorkspaceSplitView({
 
           {leftTab === 'network' && (
             <div className="flex items-center gap-1.5">
+              {session.active && onToggleProxy && (
+                <button
+                  type="button"
+                  disabled={proxyBusy}
+                  onClick={() => onToggleProxy(!session.proxyConfigured)}
+                  className={`studio-btn py-1 text-[11px] ${
+                    session.proxyConfigured
+                      ? 'border-emerald-200 bg-[#EBF9F0] text-[#1F7A3E]'
+                      : 'border-amber-300 bg-amber-50 text-amber-800'
+                  }`}
+                  title={
+                    session.proxyConfigured
+                      ? 'Click to bypass mitmproxy (useful for SSL-pinned APKs over VPN)'
+                      : 'Click to re-enable mitmproxy HTTPS interception'
+                  }
+                >
+                  {proxyBusy ? (
+                    <Loader2 className="h-3 w-3 animate-spin" />
+                  ) : session.proxyConfigured ? (
+                    <Wifi className="h-3 w-3" />
+                  ) : (
+                    <ShieldOff className="h-3 w-3" />
+                  )}
+                  {session.proxyConfigured ? 'Proxy: ON' : 'Proxy: Bypassed'}
+                </button>
+              )}
               <button
                 type="button"
                 onClick={async () => {
@@ -665,6 +697,24 @@ export function WorkspaceSplitView({
                   )}
                 </div>
               </div>
+
+              {session.active && !session.proxyConfigured && (
+                <div className="flex items-center justify-between gap-2 border-b border-amber-200 bg-amber-50 px-4 py-1.5 text-[11px] text-amber-900">
+                  <span>
+                    HTTP proxy is bypassed — traffic connects directly via host/VPN network (recommended for SSL-pinned APKs; mitmweb will not capture flows while bypassed).
+                  </span>
+                  {onToggleProxy && (
+                    <button
+                      type="button"
+                      disabled={proxyBusy}
+                      onClick={() => onToggleProxy(true)}
+                      className="shrink-0 rounded border border-amber-300 bg-white px-2 py-0.5 font-medium text-amber-900 hover:bg-amber-100"
+                    >
+                      Enable Proxy
+                    </button>
+                  )}
+                </div>
+              )}
 
               <iframe
                 ref={mitmIframeRef}
@@ -1354,13 +1404,13 @@ export function WorkspaceSplitView({
                 <div className="flex items-start gap-2">
                   <CheckCircle2 className="mt-0.5 h-3.5 w-3.5 shrink-0 text-[#1F7A3E]" />
                   <span>
-                    Auto global HTTP proxy (<code className="rounded bg-[#F3F4F6] px-1 py-0.5 font-mono text-[#111827]">:8080</code>) & clean reset on Stop
+                    Auto global HTTP proxy (<code className="rounded bg-[#F3F4F6] px-1 py-0.5 font-mono text-[#111827]">:8080</code>) & VPN-aware DNS forwarding
                   </span>
                 </div>
                 <div className="flex items-start gap-2">
                   <CheckCircle2 className="mt-0.5 h-3.5 w-3.5 shrink-0 text-[#1F7A3E]" />
                   <span>
-                    Auto mitmproxy CA injection (<code className="rounded bg-[#F3F4F6] px-1 py-0.5 font-mono text-[#111827]">/system/etc/security/cacerts</code>)
+                    Auto mitmproxy CA injection (<code className="rounded bg-[#F3F4F6] px-1 py-0.5 font-mono text-[#111827]">/system</code> + Android 14 APEX)
                   </span>
                 </div>
               </div>
