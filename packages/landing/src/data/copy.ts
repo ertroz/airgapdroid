@@ -492,7 +492,7 @@ export const COPY: Record<Lang, CopyDictionary> = {
       },
     },
     download: {
-      eyebrow: 'Unduh AirgapDroid v1.0.0',
+      eyebrow: 'Unduh AirgapDroid',
       title: 'Tersedia untuk macOS, Windows & Linux',
       subtitle:
         'Aplikasi desktop native (Tauri v2) sudah mempaketkan sidecar Orchestrator, Google ADB resmi, dan Screen Agent — tinggal install dan jalankan tanpa setup Node.js manual.',
@@ -860,7 +860,7 @@ export const COPY: Record<Lang, CopyDictionary> = {
       },
     },
     download: {
-      eyebrow: 'Download AirgapDroid v1.0.0',
+      eyebrow: 'Download AirgapDroid',
       title: 'Native Installers for macOS, Windows & Linux',
       subtitle:
         'Built with Tauri v2 and bundled with the Orchestrator sidecar, official Google ADB, and Screen Agent — install and launch immediately without setting up Node.js.',

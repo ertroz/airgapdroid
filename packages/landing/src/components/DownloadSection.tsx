@@ -24,7 +24,7 @@ interface DownloadSectionProps {
 }
 
 const CLI_SNIPPET = `git clone ${SITE_CONFIG.githubUrl}.git
-cd local-web-qa-studio
+cd airgapdroid
 npm install
 npm run runtime:install   # Install / start Kiri runtime
 npm run certs:setup       # Generate mitmproxy CA (<hash>.0)
@@ -69,7 +69,7 @@ export function DownloadSection({ t, lang, detectedOs }: DownloadSectionProps) {
         <div className="mx-auto max-w-3xl text-center">
           <span className="inline-flex items-center gap-1.5 rounded-full border border-[#E54D2E]/25 bg-[#E54D2E]/5 px-3 py-1 font-mono text-[11px] font-semibold text-[#E54D2E]">
             <Package className="h-3.5 w-3.5" />
-            {t.eyebrow}
+            {t.eyebrow} {SITE_CONFIG.releaseTag}
           </span>
           <h2 className="mt-4 text-2xl font-extrabold tracking-tight text-[#111827] sm:text-3xl">
             {t.title}
