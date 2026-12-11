@@ -1016,11 +1016,12 @@ async function checkKernelModules(
       const fixCommands =
         process.platform === 'darwin'
           ? [
-              '# Set MACOS_BINDER_KERNEL_URL in .env or place compiled Image in ~/.qa-studio/kiri-guest/',
-              '# Then click "Auto-Configure Kiri Guest Kernel (KIRI_GUEST_DIR)" above.',
+              '# Click "Auto-Configure Android Kernel" above to download the binder kernel automatically.',
+              '# Optional manual override: place Image/bzImage in ~/.qa-studio/kiri-guest/ or set MACOS_BINDER_KERNEL_URL in .env',
             ]
           : [
-              '# Windows Kiri uses WSL2 kernel — set WSL_BINDER_KERNEL_URL in .env or place bzImage in ~/.qa-studio/wsl-kernel/',
+              '# Click "Auto-Configure WSL2 Binder" above to download bzImage & update %UserProfile%\\.wslconfig.',
+              '# Optional manual override: place bzImage in ~/.qa-studio/wsl-kernel/ (or set WSL_BINDER_KERNEL_URL in .env) then run:',
               'wsl --shutdown',
             ];
 

@@ -54,6 +54,13 @@ const bakedMacosBinderKernelUrl =
 const bakedWslBinderKernelUrl =
   typeof __QA_WSL_BINDER_KERNEL_URL__ !== 'undefined' ? __QA_WSL_BINDER_KERNEL_URL__ : '';
 
+const DEFAULT_WSL_BINDER_KERNEL_URL =
+  'https://github.com/ertroz/airgapdroid/releases/download/wsl-kernel-binder1/bzImage';
+const DEFAULT_MACOS_BINDER_KERNEL_URL =
+  process.arch === 'arm64'
+    ? 'https://github.com/ertroz/kiri/releases/download/binder1/Image'
+    : 'https://github.com/ertroz/kiri/releases/download/binder1/bzImage';
+
 const certsHomeDir = path.join(qaStudioHome, 'certs');
 const apkTmpDir = path.join(os.tmpdir(), 'qa-apks');
 const mitmWebPort = Number(process.env.MITM_WEB_PORT || 8082);
@@ -79,8 +86,14 @@ export const config = {
   kiriBinary: process.env.KIRI_BINARY?.trim() || 'kiri',
   kiriForkRepo:
     process.env.KIRI_REPO?.trim() || process.env.KIRI_FORK_REPO?.trim() || 'libracoder/kiri',
-  wslBinderKernelUrl: process.env.WSL_BINDER_KERNEL_URL?.trim() || bakedWslBinderKernelUrl,
-  macosBinderKernelUrl: process.env.MACOS_BINDER_KERNEL_URL?.trim() || bakedMacosBinderKernelUrl,
+  wslBinderKernelUrl:
+    process.env.WSL_BINDER_KERNEL_URL?.trim() ||
+    bakedWslBinderKernelUrl ||
+    DEFAULT_WSL_BINDER_KERNEL_URL,
+  macosBinderKernelUrl:
+    process.env.MACOS_BINDER_KERNEL_URL?.trim() ||
+    bakedMacosBinderKernelUrl ||
+    DEFAULT_MACOS_BINDER_KERNEL_URL,
   autoStopKiriOnExit: process.env.AUTO_STOP_KIRI_ON_EXIT !== 'false',
   wsScrcpyPort: Number(process.env.WS_SCRCPY_PORT || 8000),
   mitmProxyPort: Number(process.env.MITM_PROXY_PORT || 8080),
